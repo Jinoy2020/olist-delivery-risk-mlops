@@ -50,18 +50,34 @@ jobs:
 
           cd /home/ubuntu/olist-delivery-risk-mlops
 
+          echo "Recording currently deployed commit..."
+          PREVIOUS_SHA=$(git rev-parse HEAD)
+
           echo "Fetching latest repository changes..."
           git fetch origin main
           git reset --hard __DEPLOY_SHA__
 
-          echo "Saving currently running image for rollback..."
-          CURRENT_IMAGE_ID=$(sudo docker inspect --format='{{.Image}}' olist-delivery-risk-api 2>/dev/null || true)
+          echo "Checking whether scheduler files changed..."
+          SCHEDULER_CHANGED=false
 
-          if [ -n "$CURRENT_IMAGE_ID" ]; then
-            sudo docker tag "$CURRENT_IMAGE_ID" olist-delivery-risk-api:previous
+          if git diff --quiet "$PREVIOUS_SHA" "__DEPLOY_SHA__" -- \
+            Dockerfile.scheduler \
+            requirements-scheduler.txt \
+            src/monitoring/; then
+            echo "No scheduler changes detected."
+          else
+            echo "Scheduler changes detected."
+            SCHEDULER_CHANGED=true
           fi
 
-          echo "Building candidate Docker image..."
+          echo "Saving currently running API image for rollback..."
+          CURRENT_API_IMAGE=$(sudo docker inspect --format='{{.Image}}' olist-delivery-risk-api 2>/dev/null || true)
+
+          if [ -n "$CURRENT_API_IMAGE" ]; then
+            sudo docker tag "$CURRENT_API_IMAGE" olist-delivery-risk-api:previous
+          fi
+
+          echo "Building candidate API image..."
           sudo docker build -t olist-delivery-risk-api:candidate .
 
           echo "Replacing API container..."
@@ -79,39 +95,130 @@ jobs:
 
           echo "Checking API health..."
 
+          API_HEALTHY=false
+
           for attempt in $(seq 1 20); do
             if curl --fail --silent http://localhost:8000/; then
               if curl --fail --silent http://localhost:8000/monitoring/drift; then
                 sudo docker tag olist-delivery-risk-api:candidate olist-delivery-risk-api:latest
-                echo "Deployment and API health checks successful."
-                exit 0
+                echo "API deployment and health checks successful."
+                API_HEALTHY=true
+                break
               fi
             fi
 
             sleep 3
           done
 
-          echo "API health check failed. Attempting rollback..."
+          if [ "$API_HEALTHY" != "true" ]; then
+            echo "API health check failed. Attempting rollback..."
 
-          sudo docker stop olist-delivery-risk-api || true
-          sudo docker rm olist-delivery-risk-api || true
+            sudo docker stop olist-delivery-risk-api || true
+            sudo docker rm olist-delivery-risk-api || true
 
-          if sudo docker image inspect olist-delivery-risk-api:previous >/dev/null 2>&1; then
-            sudo docker run -d \
-              --name olist-delivery-risk-api \
-              --restart unless-stopped \
-              -p 8000:8000 \
-              -e MONITORING_DB_PATH=/data/monitoring.db \
-              -e MONITORING_DATA_DIR=/data \
-              -v /home/ubuntu/olist-api-data:/data \
-              olist-delivery-risk-api:previous
+            if sudo docker image inspect olist-delivery-risk-api:previous >/dev/null 2>&1; then
+              sudo docker run -d \
+                --name olist-delivery-risk-api \
+                --restart unless-stopped \
+                -p 8000:8000 \
+                -e MONITORING_DB_PATH=/data/monitoring.db \
+                -e MONITORING_DATA_DIR=/data \
+                -v /home/ubuntu/olist-api-data:/data \
+                olist-delivery-risk-api:previous
 
-            echo "Previous image restarted."
-          else
-            echo "No previous image available for rollback."
+              echo "Previous API image restarted."
+            else
+              echo "No previous API image available for rollback."
+            fi
+
+            exit 1
           fi
 
-          exit 1
+          echo "API deployment completed successfully."
+
+          if [ "$SCHEDULER_CHANGED" = "true" ]; then
+
+            echo "Saving currently running scheduler image for rollback..."
+
+            CURRENT_SCHEDULER_IMAGE=$(sudo docker inspect --format='{{.Image}}' olist-delivery-risk-scheduler 2>/dev/null || true)
+
+            if [ -n "$CURRENT_SCHEDULER_IMAGE" ]; then
+              sudo docker tag "$CURRENT_SCHEDULER_IMAGE" olist-delivery-risk-scheduler:previous
+            fi
+
+            echo "Building candidate scheduler image..."
+
+            sudo docker build \
+              -f Dockerfile.scheduler \
+              -t olist-delivery-risk-scheduler:candidate .
+
+            echo "Replacing scheduler container..."
+
+            sudo docker stop olist-delivery-risk-scheduler || true
+            sudo docker rm olist-delivery-risk-scheduler || true
+
+            sudo docker run -d \
+              --name olist-delivery-risk-scheduler \
+              --restart unless-stopped \
+              --add-host=host.docker.internal:host-gateway \
+              -v /home/ubuntu/olist-api-data:/data \
+              -e DRIFT_API_BASE_URL=http://host.docker.internal:8000 \
+              -e DRIFT_REFERENCE_PATH=/data/reference/train.csv \
+              -e MONITORING_DATA_DIR=/data \
+              olist-delivery-risk-scheduler:candidate
+
+            echo "Checking scheduler startup..."
+
+            SCHEDULER_HEALTHY=false
+
+            for attempt in $(seq 1 10); do
+              if [ "$(sudo docker inspect --format='{{.State.Running}}' olist-delivery-risk-scheduler 2>/dev/null || true)" = "true" ]; then
+                if sudo docker logs olist-delivery-risk-scheduler 2>&1 | grep -q "Scheduled drift monitoring started"; then
+                  SCHEDULER_HEALTHY=true
+                  break
+                fi
+              fi
+
+              sleep 3
+            done
+
+            if [ "$SCHEDULER_HEALTHY" = "true" ]; then
+              sudo docker tag olist-delivery-risk-scheduler:candidate olist-delivery-risk-scheduler:latest
+              echo "Scheduler deployment successful."
+            else
+              echo "Scheduler startup failed. Attempting rollback..."
+
+              sudo docker logs --tail 50 olist-delivery-risk-scheduler || true
+
+              sudo docker stop olist-delivery-risk-scheduler || true
+              sudo docker rm olist-delivery-risk-scheduler || true
+
+              if sudo docker image inspect olist-delivery-risk-scheduler:previous >/dev/null 2>&1; then
+                sudo docker run -d \
+                  --name olist-delivery-risk-scheduler \
+                  --restart unless-stopped \
+                  --add-host=host.docker.internal:host-gateway \
+                  -v /home/ubuntu/olist-api-data:/data \
+                  -e DRIFT_API_BASE_URL=http://host.docker.internal:8000 \
+                  -e DRIFT_REFERENCE_PATH=/data/reference/train.csv \
+                  -e MONITORING_DATA_DIR=/data \
+                  olist-delivery-risk-scheduler:previous
+
+                echo "Previous scheduler image restarted."
+              else
+                echo "No previous scheduler image available for rollback."
+              fi
+
+              exit 1
+            fi
+
+          else
+            echo "Scheduler files unchanged. Keeping existing scheduler container."
+          fi
+
+          echo "Deployment completed successfully."
+          echo "API and scheduler deployment checks finished."
+
           REMOTE
           )
 
@@ -123,8 +230,8 @@ jobs:
             --instance-ids "i-0c98384d067e8b7cf" \
             --document-name "AWS-RunShellScript" \
             --parameters "$PARAMETERS" \
-            --timeout-seconds 180 \
-            --comment "Deploy Olist API commit $DEPLOY_SHA" \
+            --timeout-seconds 900 \
+            --comment "Deploy Olist API and scheduler commit $DEPLOY_SHA" \
             --query "Command.CommandId" \
             --output text)
 
