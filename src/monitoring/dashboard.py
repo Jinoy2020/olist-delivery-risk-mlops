@@ -133,6 +133,35 @@ if df.empty:
     st.warning("No prediction records available yet.")
     st.stop()
 
+# ---------------------------------------------------------
+# TRAFFIC SOURCE CLASSIFICATION
+# ---------------------------------------------------------
+
+# Older records or API responses without this field are unknown.
+if "traffic_source" not in df.columns:
+    df["traffic_source"] = "unknown"
+
+df["traffic_source"] = (
+    df["traffic_source"]
+    .fillna("unknown")
+    .astype(str)
+    .str.lower()
+)
+
+df.loc[
+    ~df["traffic_source"].isin(
+        ["production", "test", "unknown"]
+    ),
+    "traffic_source"
+] = "unknown"
+
+production_df = df[df["traffic_source"] == "production"].copy()
+test_df = df[df["traffic_source"] == "test"].copy()
+unknown_df = df[df["traffic_source"] == "unknown"].copy()
+
+production_count = len(production_df)
+test_count = len(test_df)
+unknown_count = len(unknown_df)
 
 required_prediction_columns = [
     "timestamp",
@@ -539,7 +568,64 @@ st.divider()
 # PREDICTION OVERVIEW
 # ---------------------------------------------------------
 
-st.subheader("Prediction Overview")
+# ---------------------------------------------------------
+# PREDICTION OVERVIEW
+# ---------------------------------------------------------
+
+st.subheader("Prediction Traffic Sources")
+
+col1, col2, col3 = st.columns(3)
+
+col1.metric("Production Predictions", f"{production_count:,}")
+col2.metric("Test Predictions", f"{test_count:,}")
+col3.metric("Unknown Predictions", f"{unknown_count:,}")
+
+st.caption(
+    "Predictions are classified using the X-Traffic-Source "
+    "request header. Unknown records are not assumed to be production."
+)
+
+st.divider()
+
+st.subheader("Production Prediction Overview")
+
+if production_df.empty:
+
+    st.info(
+        "No production predictions recorded yet. "
+        "Production statistics will appear when genuine production "
+        "requests are received."
+    )
+
+else:
+
+    production_total = len(production_df)
+
+    production_delayed = int(
+        (production_df["prediction"] == 1).sum()
+    )
+
+    production_on_time = int(
+        (production_df["prediction"] == 0).sum()
+    )
+
+    production_avg_probability = float(
+        production_df["delay_probability"].mean()
+    )
+
+    col1, col2, col3, col4 = st.columns(4)
+
+    col1.metric("Total Predictions", f"{production_total:,}")
+    col2.metric("Predicted Delayed", f"{production_delayed:,}")
+    col3.metric("Predicted On Time", f"{production_on_time:,}")
+    col4.metric(
+        "Average Delay Probability",
+        f"{production_avg_probability:.1%}"
+    )
+
+st.divider()
+
+st.subheader("All-Traffic Prediction Overview")
 
 col1, col2, col3, col4 = st.columns(4)
 
@@ -551,6 +637,11 @@ col4.metric(
     f"{avg_probability:.1%}"
 )
 
+st.caption(
+    "This section includes production, test and unknown predictions. "
+    "It is not a measure of production performance."
+)
+
 st.divider()
 
 
@@ -558,7 +649,7 @@ st.divider()
 # PREDICTION DISTRIBUTION
 # ---------------------------------------------------------
 
-st.subheader("Prediction Distribution")
+st.subheader("Prediction Distribution — All Traffic")
 
 chart_col1, chart_col2 = st.columns(2)
 
@@ -597,7 +688,7 @@ st.divider()
 # PREDICTION HISTORY
 # ---------------------------------------------------------
 
-st.subheader("Prediction History")
+st.subheader("Prediction History — All Traffic")
 
 history = (
     df.sort_values("timestamp")
@@ -616,7 +707,7 @@ st.divider()
 # MODEL INFORMATION
 # ---------------------------------------------------------
 
-st.subheader("Model Information")
+st.subheader("Model Information — All Traffic")
 
 model_col1, model_col2 = st.columns(2)
 

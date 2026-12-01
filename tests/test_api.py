@@ -40,7 +40,11 @@ def test_predict():
         "customer_state": "SP",
     }
 
-    response = client.post("/predict", json=payload)
+    response = client.post(
+        "/predict",
+        json=payload,
+        headers={"X-Traffic-Source": "test"},
+    )
 
     assert response.status_code == 200
 
@@ -65,9 +69,15 @@ def test_predict_invalid_input():
         "customer_state": "SP",
     }
 
-    response = client.post("/predict", json=payload)
+    response = client.post(
+        "/predict",
+        json=payload,
+        headers={"X-Traffic-Source": "test"},
+    )
 
     assert response.status_code == 422
+
+
 def test_monitoring_metrics():
     response = client.get("/monitoring/metrics")
 
@@ -85,6 +95,8 @@ def test_monitoring_metrics():
 
     assert result["total_requests"] >= 1
     assert result["successful_requests"] >= 1
+
+
 def test_monitoring_metrics_history():
     response = client.get("/monitoring/metrics/history")
 
@@ -104,6 +116,8 @@ def test_monitoring_metrics_history():
         assert "path" in record
         assert "status_code" in record
         assert "response_time_ms" in record
+
+
 def test_performance_alert_persistence(tmp_path, monkeypatch):
     test_db = tmp_path / "test_monitoring.db"
 
@@ -131,6 +145,8 @@ def test_performance_alert_persistence(tmp_path, monkeypatch):
     assert record[2] == "/predict"
     assert record[3] == 650.0
     assert record[4] == 200
+
+
 def test_monitoring_alerts():
     response = client.get("/monitoring/alerts")
 
@@ -141,6 +157,7 @@ def test_monitoring_alerts():
     assert "total_returned" in result
     assert "alerts" in result
     assert isinstance(result["alerts"], list)
+
 
 @patch("src.api.main.get_features_from_feast")
 def test_predict_with_feast(mock_get_features):
@@ -156,7 +173,8 @@ def test_predict_with_feast(mock_get_features):
     }
 
     response = client.post(
-        "/predict-with-feast/test-order-001"
+        "/predict-with-feast/test-order-001",
+        headers={"X-Traffic-Source": "test"},
     )
 
     assert response.status_code == 200
@@ -172,6 +190,7 @@ def test_predict_with_feast(mock_get_features):
 
     mock_get_features.assert_called_once_with("test-order-001")
 
+
 @patch("src.api.main.get_features_from_feast")
 def test_predict_with_feast_missing_features(mock_get_features):
     from fastapi import HTTPException
@@ -182,11 +201,13 @@ def test_predict_with_feast_missing_features(mock_get_features):
     )
 
     response = client.post(
-        "/predict-with-feast/missing-order-001"
+        "/predict-with-feast/missing-order-001",
+        headers={"X-Traffic-Source": "test"},
     )
 
     assert response.status_code == 404
     assert response.json()["detail"] == "Feature missing"
+
 
 @patch("src.api.main.get_features_from_feast")
 def test_predict_with_feast_server_unavailable(mock_get_features):
@@ -198,13 +219,16 @@ def test_predict_with_feast_server_unavailable(mock_get_features):
     )
 
     response = client.post(
-        "/predict-with-feast/test-order-002"
+        "/predict-with-feast/test-order-002",
+        headers={"X-Traffic-Source": "test"},
     )
 
     assert response.status_code == 503
     assert response.json()["detail"] == (
         "Unable to connect to Feast feature server."
     )
+
+
 import json
 from pathlib import Path
 
@@ -255,6 +279,7 @@ def test_monitoring_drift_without_file(tmp_path, monkeypatch):
 
 def test_monitoring_drift_report_returns_html(tmp_path, monkeypatch):
     report_path = tmp_path / "data_drift_report.html"
+
     report_path.write_text(
         "<html><body>Drift Report</body></html>",
         encoding="utf-8",

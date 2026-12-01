@@ -1,34 +1,54 @@
 
 import os
 import sqlite3
-from fastapi import Query
-import mlflow
-import mlflow.sklearn
-import pandas as pd
 import time
 import httpx
 import json
-from pathlib import Path
-from fastapi.responses import HTMLResponse
-from fastapi.responses import FileResponse
+import mlflow
+import mlflow.sklearn
+import pandas as pd
+
+from threading import Lock
+
+from fastapi import (
+    FastAPI,
+    HTTPException,
+    Query,
+    Request,
+)
+from fastapi.responses import (
+    HTMLResponse,
+    FileResponse,
+    Response,
+)
+from pydantic import BaseModel, Field
+
+from prometheus_client import (
+    Counter,
+    Histogram,
+    generate_latest,
+    CONTENT_TYPE_LATEST,
+)
 
 from src.monitoring.storage import (
     DRIFT_ALERT_PATH,
     DRIFT_REPORT_PATH,
 )
 
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
-from src.monitoring.prediction_logger import DB_PATH, log_prediction
-from threading import Lock
-from fastapi import Request
+from src.monitoring.prediction_logger import (
+    DB_PATH,
+    log_prediction,
+)
+
 from src.monitoring.performance_logger import (
     log_request_metric,
     log_performance_alert,
 )
 
+
 MODEL_NAME = "olist-delivery-risk-classifier"
 MODEL_VERSION = "1"
+
 FEAST_SERVER_URL = os.getenv(
     "FEAST_SERVER_URL",
     "http://127.0.0.1:6566"
@@ -45,8 +65,11 @@ FEAST_FEATURES = [
     "olist_order_live_features:customer_state",
 ]
 
-# Load the model from a local artifact directory in Docker.
-# Otherwise, load the registered model from local MLflow.
+
+# --------------------------------------------------
+# Model Loading
+# --------------------------------------------------
+
 MODEL_PATH = os.getenv("MODEL_PATH")
 
 if MODEL_PATH:
@@ -64,6 +87,7 @@ app = FastAPI(
     version="1.0.0",
 )
 
+
 # --------------------------------------------------
 # API Performance Monitoring
 # --------------------------------------------------
@@ -80,6 +104,26 @@ request_metrics = {
 metrics_lock = Lock()
 
 
+# --------------------------------------------------
+# Prometheus Metrics
+# --------------------------------------------------
+
+PROM_REQUEST_COUNT = Counter(
+    "olist_api_requests_total",
+    "Total number of API requests",
+    ["method", "endpoint", "status_code"],
+)
+
+PROM_REQUEST_LATENCY = Histogram(
+    "olist_api_request_duration_seconds",
+    "API request duration in seconds",
+    ["method", "endpoint"],
+)
+
+
+# --------------------------------------------------
+# API Request Middleware
+# --------------------------------------------------
 
 @app.middleware("http")
 async def monitor_requests(request: Request, call_next):
@@ -87,15 +131,35 @@ async def monitor_requests(request: Request, call_next):
 
     try:
         response = await call_next(request)
+
     except Exception:
         response_time_ms = (
             time.perf_counter() - start_time
         ) * 1000
 
+        endpoint = getattr(
+            request.scope.get("route"),
+            "path",
+            "unmatched",
+        )
+
         with metrics_lock:
             request_metrics["total_requests"] += 1
             request_metrics["error_requests"] += 1
             request_metrics["total_response_time_ms"] += response_time_ms
+
+        # Record failed requests in Prometheus.
+        if request.url.path != "/metrics":
+            PROM_REQUEST_COUNT.labels(
+                method=request.method,
+                endpoint=endpoint,
+                status_code="500",
+            ).inc()
+
+            PROM_REQUEST_LATENCY.labels(
+                method=request.method,
+                endpoint=endpoint,
+            ).observe(response_time_ms / 1000)
 
         log_request_metric(
             request.method,
@@ -103,6 +167,7 @@ async def monitor_requests(request: Request, call_next):
             500,
             response_time_ms
         )
+
         log_performance_alert(
             "HTTP_ERROR",
             "Unhandled API exception detected",
@@ -117,6 +182,27 @@ async def monitor_requests(request: Request, call_next):
         time.perf_counter() - start_time
     ) * 1000
 
+    endpoint = getattr(
+        request.scope.get("route"),
+        "path",
+        "unmatched",
+    )
+
+    # Record successful and HTTP-error responses in Prometheus.
+    # Exclude /metrics to avoid counting Prometheus scrapes.
+    if request.url.path != "/metrics":
+        PROM_REQUEST_COUNT.labels(
+            method=request.method,
+            endpoint=endpoint,
+            status_code=str(response.status_code),
+        ).inc()
+
+        PROM_REQUEST_LATENCY.labels(
+            method=request.method,
+            endpoint=endpoint,
+        ).observe(response_time_ms / 1000)
+
+    # Preserve existing in-memory monitoring.
     with metrics_lock:
         request_metrics["total_requests"] += 1
         request_metrics["total_response_time_ms"] += response_time_ms
@@ -136,12 +222,14 @@ async def monitor_requests(request: Request, call_next):
             response_time_ms,
         )
 
+    # Preserve existing SQLite request history.
     log_request_metric(
         request.method,
         request.url.path,
         response.status_code,
         response_time_ms
     )
+
     if response.status_code >= 400:
         log_performance_alert(
             "HTTP_ERROR",
@@ -167,6 +255,22 @@ async def monitor_requests(request: Request, call_next):
     return response
 
 
+# --------------------------------------------------
+# Prometheus Metrics Endpoint
+# --------------------------------------------------
+
+@app.get("/metrics", include_in_schema=False)
+def prometheus_metrics():
+    return Response(
+        content=generate_latest(),
+        media_type=CONTENT_TYPE_LATEST,
+    )
+
+
+# --------------------------------------------------
+# Request Schema
+# --------------------------------------------------
+
 class OrderFeatures(BaseModel):
     purchase_month: int = Field(ge=1, le=12)
     purchase_day_of_week: int = Field(ge=0, le=6)
@@ -176,6 +280,11 @@ class OrderFeatures(BaseModel):
     total_price: float = Field(ge=0)
     total_freight_value: float = Field(ge=0)
     customer_state: str = Field(min_length=2, max_length=2)
+
+
+# --------------------------------------------------
+# Feast Feature Retrieval
+# --------------------------------------------------
 
 def get_features_from_feast(order_id: str) -> dict:
     payload = {
@@ -224,12 +333,16 @@ def get_features_from_feast(order_id: str) -> dict:
 
     return features
 
+
+# --------------------------------------------------
+# Feast-Based Prediction
+# --------------------------------------------------
+
 @app.post("/predict-with-feast/{order_id}")
 def predict_with_feast(order_id: str, request: Request):
     try:
         features = get_features_from_feast(order_id)
 
-        # Validate the retrieved features using the existing schema.
         order = OrderFeatures(**features)
 
         input_data = pd.DataFrame([order.model_dump()])
@@ -238,12 +351,15 @@ def predict_with_feast(order_id: str, request: Request):
         probabilities = model.predict_proba(input_data)[0]
 
         delay_probability = float(probabilities[1])
+
         traffic_source = request.headers.get(
-    "X-Traffic-Source", "unknown"
+            "X-Traffic-Source",
+            "unknown"
         ).lower()
 
         if traffic_source not in {"test", "production"}:
             traffic_source = "unknown"
+
         log_prediction(
             input_features=order.model_dump(),
             prediction=prediction,
@@ -275,6 +391,11 @@ def predict_with_feast(order_id: str, request: Request):
             detail=f"Feast-based prediction failed: {str(exc)}",
         ) from exc
 
+
+# --------------------------------------------------
+# Root Endpoint
+# --------------------------------------------------
+
 @app.get("/")
 def root():
     return {
@@ -283,6 +404,10 @@ def root():
         "version": MODEL_VERSION,
     }
 
+
+# --------------------------------------------------
+# Health Check
+# --------------------------------------------------
 
 @app.get("/health")
 def health():
@@ -295,6 +420,7 @@ def health():
         with sqlite3.connect(DB_PATH, timeout=3) as connection:
             connection.execute("SELECT 1")
             database_connected = True
+
     except sqlite3.Error:
         database_connected = False
 
@@ -310,6 +436,11 @@ def health():
         "database_connected": database_connected,
         "health_check_response_time_ms": round(response_time_ms, 2),
     }
+
+
+# --------------------------------------------------
+# Existing JSON Monitoring Metrics
+# --------------------------------------------------
 
 @app.get("/monitoring/metrics")
 def get_monitoring_metrics():
@@ -342,8 +473,15 @@ def get_monitoring_metrics():
             ),
         }
 
+
+# --------------------------------------------------
+# Existing SQLite Metrics History
+# --------------------------------------------------
+
 @app.get("/monitoring/metrics/history")
-def get_metrics_history(limit: int = Query(default=500, ge=1, le=5000)):
+def get_metrics_history(
+    limit: int = Query(default=500, ge=1, le=5000)
+):
     try:
         with sqlite3.connect(DB_PATH, timeout=5) as connection:
             connection.row_factory = sqlite3.Row
@@ -377,6 +515,12 @@ def get_metrics_history(limit: int = Query(default=500, ge=1, le=5000)):
             status_code=500,
             detail="Unable to retrieve API performance history.",
         ) from exc
+
+
+# --------------------------------------------------
+# Performance Alerts
+# --------------------------------------------------
+
 @app.get("/monitoring/alerts")
 def get_performance_alerts(
     limit: int = Query(default=100, ge=1, le=1000)
@@ -418,6 +562,11 @@ def get_performance_alerts(
             detail="Unable to retrieve API performance alerts.",
         ) from exc
 
+
+# --------------------------------------------------
+# Prediction Monitoring
+# --------------------------------------------------
+
 @app.get("/monitoring/predictions")
 def get_monitoring_predictions(
     limit: int = Query(default=100, ge=1, le=1000),
@@ -457,7 +606,7 @@ def get_monitoring_predictions(
                 {
                     "timestamp": row["timestamp"],
                     "order_id": row["order_id"],
-                    "input_features": __import__("json").loads(
+                    "input_features": json.loads(
                         row["input_features"]
                     ),
                     "prediction": row["prediction"],
@@ -478,6 +627,12 @@ def get_monitoring_predictions(
             status_code=500,
             detail="Unable to retrieve monitoring predictions.",
         ) from exc
+
+
+# --------------------------------------------------
+# Drift Monitoring Status
+# --------------------------------------------------
+
 @app.get("/monitoring/drift")
 def get_drift_status():
     if not DRIFT_ALERT_PATH.exists():
@@ -498,7 +653,16 @@ def get_drift_status():
             status_code=500,
             detail="Unable to retrieve drift monitoring status.",
         ) from exc
-@app.get("/monitoring/drift/report", response_class=HTMLResponse)
+
+
+# --------------------------------------------------
+# Drift Report
+# --------------------------------------------------
+
+@app.get(
+    "/monitoring/drift/report",
+    response_class=HTMLResponse
+)
 def get_drift_report():
     if not DRIFT_REPORT_PATH.exists():
         raise HTTPException(
@@ -515,6 +679,12 @@ def get_drift_report():
             status_code=500,
             detail="Unable to read drift report.",
         ) from exc
+
+
+# --------------------------------------------------
+# Standard Prediction
+# --------------------------------------------------
+
 @app.post("/predict")
 def predict(order: OrderFeatures, request: Request):
     try:
@@ -524,12 +694,15 @@ def predict(order: OrderFeatures, request: Request):
         probabilities = model.predict_proba(input_data)[0]
 
         delay_probability = float(probabilities[1])
+
         traffic_source = request.headers.get(
-    "X-Traffic-Source", "unknown"
+            "X-Traffic-Source",
+            "unknown"
         ).lower()
 
         if traffic_source not in {"test", "production"}:
             traffic_source = "unknown"
+
         log_prediction(
             input_features=order.model_dump(),
             prediction=prediction,
@@ -553,4 +726,4 @@ def predict(order: OrderFeatures, request: Request):
         raise HTTPException(
             status_code=500,
             detail=f"Prediction failed: {str(exc)}",
-        )
+        ) from exc
