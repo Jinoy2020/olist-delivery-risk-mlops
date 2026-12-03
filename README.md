@@ -51,7 +51,6 @@ The project follows a 10-phase MLOps architecture:
 
 ![Olist MLOps Architecture](docs/architecture.png)
 
-> Place the final architecture diagram at `docs/architecture.png`, or update the image path to match its actual location in the repository.
 
 ### Workflow Steps
 
