@@ -64,6 +64,9 @@ jobs:
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ap-south-1
+      - name: Remove local DVC AWS profile for CI
+        run: |
+          sed -i '/^[[:space:]]*profile[[:space:]]*=/d' .dvc/config
 
       - name: Pull raw dataset from DVC
         run: dvc pull data/raw.dvc
