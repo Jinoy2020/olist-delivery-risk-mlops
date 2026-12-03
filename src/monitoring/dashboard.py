@@ -14,11 +14,11 @@ import streamlit as st
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-# AWS EC2 API address.
+# Local FastAPI address.
 # You can override this using the API_BASE_URL environment variable.
 API_BASE_URL = os.getenv(
     "API_BASE_URL",
-    "http://16.4.43.214:8000"
+    "http://localhost:8000"
 ).rstrip("/")
 
 API_URL = f"{API_BASE_URL}/monitoring/predictions?limit=1000"
@@ -122,9 +122,8 @@ try:
 except requests.RequestException as exc:
     st.error(f"Unable to connect to the monitoring API: {exc}")
     st.info(
-        "Check whether the AWS EC2 instance is running, "
-        "the Docker API container is healthy, and port 8000 "
-        "is allowed by your security group."
+        "Check whether the local Docker API container is running "
+        "and healthy, and whether port 8000 is accessible."
     )
     st.stop()
 
@@ -979,7 +978,7 @@ try:
     st.subheader("Evidently Drift Report")
 
     st.caption(
-        "Open the latest HTML drift report served directly by the EC2 API."
+        "Open the latest HTML drift report served by the local FastAPI container."
     )
 
     st.link_button(
