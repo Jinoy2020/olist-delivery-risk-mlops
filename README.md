@@ -802,11 +802,6 @@ GitHub:
 
 https://github.com/Jinoy2020/olist-delivery-risk-mlops
 
-Development branch:
-
-```text
-phase-10-ml-pipeline-automation
-```
 
 ---
 
