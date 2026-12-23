@@ -1,8 +1,8 @@
+
 from pathlib import Path
 import json
+import joblib
 
-import mlflow
-import mlflow.sklearn
 import pandas as pd
 
 from sklearn.metrics import (
@@ -21,12 +21,20 @@ from sklearn.metrics import (
 # --------------------------------------------------
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
+
 DATA_PATH = ROOT_DIR / "data" / "processed" / "test.csv"
+
 REPORT_DIR = ROOT_DIR / "reports"
 REPORT_PATH = REPORT_DIR / "test_evaluation.json"
 
-MODEL_NAME = "olist-delivery-risk-classifier"
-MODEL_VERSION = "1"
+PIPELINE_RUN_DIR = (
+    REPORT_DIR / "pipeline_runs" / "20261203_075140"
+)
+
+MODEL_PATH = (
+    PIPELINE_RUN_DIR / "models" / "best_model.joblib"
+)
+
 THRESHOLD = 0.50
 
 TARGET = "is_delayed"
@@ -68,15 +76,16 @@ def load_test_data():
 
 
 # --------------------------------------------------
-# Load registered model
+# Load newly trained model
 # --------------------------------------------------
 
-def load_registered_model():
-    mlflow.set_tracking_uri("sqlite:///mlflow.db")
+def load_model():
+    if not MODEL_PATH.exists():
+        raise FileNotFoundError(
+            f"Trained model not found: {MODEL_PATH}"
+        )
 
-    model = mlflow.sklearn.load_model(
-        f"models:/{MODEL_NAME}/{MODEL_VERSION}"
-    )
+    model = joblib.load(MODEL_PATH)
 
     return model
 
@@ -94,18 +103,18 @@ def evaluate():
     print("Actual class distribution:")
     print(y_test.value_counts().to_dict())
 
-    print("\nLoading registered model...")
+    print("\nLoading newly trained model...")
 
-    model = load_registered_model()
+    model = load_model()
 
     expected_features = model.feature_names_in_.tolist()
 
     if X_test.columns.tolist() != expected_features:
         raise ValueError(
-            "Test features do not match registered model features."
+            "Test features do not match trained model features."
         )
 
-    print("Registered model loaded successfully.")
+    print("Newly trained model loaded successfully.")
 
     # Generate predictions
     probabilities = model.predict_proba(X_test)[:, 1]
@@ -113,8 +122,9 @@ def evaluate():
 
     # Calculate metrics
     metrics = {
-        "model_name": MODEL_NAME,
-        "model_version": MODEL_VERSION,
+        "model_source": "pipeline_run",
+        "pipeline_run": PIPELINE_RUN_DIR.name,
+        "model_name": "logistic_regression",
         "threshold": THRESHOLD,
         "test_samples": len(y_test),
         "actual_delayed": int(y_test.sum()),

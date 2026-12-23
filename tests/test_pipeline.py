@@ -490,3 +490,67 @@ def test_model_validation_handles_missing_and_non_numeric_metrics():
 
     assert non_numeric_metric["passed"] is False
     assert non_numeric_metric["pr_auc"] is None
+
+def test_full_pipeline_runs_data_stages_and_training(
+    tmp_path, monkeypatch
+):
+    """Full mode must run data processing before model training."""
+
+    import src.pipeline.run_pipeline as pipeline
+
+    monkeypatch.setattr(pipeline, "PROJECT_ROOT", tmp_path)
+
+    processed_dir = tmp_path / "data" / "processed"
+    processed_dir.mkdir(parents=True)
+
+    calls = []
+
+    def fake_validate():
+        calls.append("validation")
+
+    def fake_build_features():
+        calls.append("features")
+        return pd.DataFrame({"feature": [1, 2, 3]})
+
+    def fake_split():
+        calls.append("splitting")
+
+    def fake_training(run_dir, register_model=False):
+        calls.append("training")
+        return {
+            "model_training": {"status": "success"},
+            "model_evaluation": {
+                "status": "success",
+                "dataset": "validation",
+            },
+        }
+
+    monkeypatch.setattr(pipeline.validate, "main", fake_validate)
+    monkeypatch.setattr(
+        pipeline.build_features,
+        "build_features",
+        fake_build_features,
+    )
+    monkeypatch.setattr(pipeline.split_data, "main", fake_split)
+    monkeypatch.setattr(pipeline, "run_model_training", fake_training)
+
+    result = pipeline.run_data_pipeline(full=True)
+
+    assert calls == [
+        "validation",
+        "features",
+        "splitting",
+        "training",
+    ]
+
+    assert result["status"] == "success"
+    assert result["stages"]["model_training"]["status"] == "success"
+
+
+def test_full_and_train_only_are_incompatible():
+    """Full and training-only modes must not run together."""
+
+    import src.pipeline.run_pipeline as pipeline
+
+    with pytest.raises(ValueError, match="cannot be used together"):
+        pipeline.run_data_pipeline(full=True, train_only=True)

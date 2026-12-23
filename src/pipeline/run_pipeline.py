@@ -1,3 +1,4 @@
+
 from pathlib import Path
 import sys
 import json
@@ -15,7 +16,6 @@ from src.data import validate
 from src.features import build_features, split_data
 
 
-
 def create_run_directory():
     """Create a unique directory for pipeline execution reports."""
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -24,14 +24,83 @@ def create_run_directory():
     run_dir.mkdir(parents=True, exist_ok=False)
 
     return run_dir
+
+
+def run_model_training(run_dir, register_model=False):
+    """Train, evaluate and optionally register the selected model."""
+
+    from src.models import train
+
+    model_output_dir = run_dir / "models"
+
+    training_result = train.main(
+        model_dir=model_output_dir,
+        register_model=register_model,
+    )
+
+    model_path = model_output_dir / "best_model.joblib"
+    metrics_path = model_output_dir / "validation_metrics.json"
+
+    if not model_path.exists() or not metrics_path.exists():
+        raise RuntimeError(
+            "Training did not produce the expected model artifacts."
+        )
+
+    with open(metrics_path, "r", encoding="utf-8") as file:
+        validation_results = json.load(file)
+
+    best_model_metrics = next(
+        metric
+        for metric in validation_results["validation_metrics"]
+        if metric["model"] == validation_results["best_model"]
+    )
+
+    stages = {
+        "model_training": {
+            "status": "success",
+            "model_path": str(model_path),
+            "metrics_path": str(metrics_path),
+        },
+        "model_evaluation": {
+            "status": "success",
+            "dataset": "validation",
+            "best_model": validation_results["best_model"],
+            "metrics": best_model_metrics,
+        },
+    }
+
+    if register_model:
+        registered_model = training_result.get("registered_model")
+
+        if not registered_model:
+            raise RuntimeError(
+                "Model registration was requested but no registered "
+                "model details were returned."
+            )
+
+        stages["model_registration"] = {
+            "status": "success",
+            "model_name": registered_model["name"],
+            "version": registered_model["version"],
+        }
+
+    return stages
+
+
 def run_data_pipeline(
     overwrite=False,
     dry_run=False,
     train_only=False,
+    full=False,
     overwrite_model=False,
     register_model=False,
 ):
-    """Execute data validation, feature engineering and splitting."""
+    """Execute the Olist MLOps pipeline."""
+
+    if full and train_only:
+        raise ValueError(
+            "--full and --train-only cannot be used together."
+        )
 
     print("\n========== OLIST MLOPS PIPELINE ==========\n")
 
@@ -43,7 +112,9 @@ def run_data_pipeline(
         PROJECT_ROOT / "data" / "processed" / "test.csv",
     ]
 
-    existing_files = [path for path in protected_files if path.exists()]
+    existing_files = [
+        path for path in protected_files if path.exists()
+    ]
 
     if train_only:
         required_files = [
@@ -52,18 +123,26 @@ def run_data_pipeline(
         ]
 
         missing_files = [
-            path.name for path in required_files if not path.exists()
+            path.name
+            for path in required_files
+            if not path.exists()
         ]
 
         if missing_files:
             raise FileNotFoundError(
-                f"Required training files are missing: {', '.join(missing_files)}"
+                f"Required training files are missing: "
+                f"{', '.join(missing_files)}"
             )
 
         print("\n[TRAINING-ONLY MODE]")
         print("Using existing train.csv and validation.csv.")
         print("The test.csv file will not be used.")
-    # Dry-run mode: preview without modifying files
+
+    if full:
+        print("\n[FULL PIPELINE MODE]")
+        print("Data processing and model training will run sequentially.")
+
+    # Dry-run mode
     if dry_run:
         print("\n[DRY RUN] Pipeline execution preview")
         print("Existing processed files:")
@@ -74,7 +153,7 @@ def run_data_pipeline(
         else:
             print("  None")
 
-        if existing_files and not overwrite:
+        if existing_files and not overwrite and not train_only:
             print("\nExecution would be blocked to protect existing files.")
         else:
             print("\nPreflight passed. Pipeline stages are ready to execute.")
@@ -85,9 +164,11 @@ def run_data_pipeline(
             "overwrite": overwrite,
         }
 
-    # Stop if existing files would be overwritten
+    # Prevent accidental overwriting
     if existing_files and not overwrite and not train_only:
-        filenames = ", ".join(path.name for path in existing_files)
+        filenames = ", ".join(
+            path.name for path in existing_files
+        )
 
         raise FileExistsError(
             f"Existing processed datasets detected: {filenames}. "
@@ -103,59 +184,30 @@ def run_data_pipeline(
     }
 
     try:
+        # Training-only mode
         if train_only:
             print("\n[TRAINING] Training model using existing splits...")
 
-            from src.models import train
-
-            model_output_dir = run_dir / "models"
-            training_result = train.main(
-                model_dir=model_output_dir,
-                register_model=register_model,
-            )
-           
-            model_path = model_output_dir / "best_model.joblib"
-            metrics_path = model_output_dir / "validation_metrics.json"
-
-            if not model_path.exists() or not metrics_path.exists():
-                raise RuntimeError(
-                    "Training did not produce the expected model artifacts."
+            results["stages"].update(
+                run_model_training(
+                    run_dir,
+                    register_model=register_model,
                 )
-
-            results["stages"]["model_training"] = {
-                "status": "success",
-                "model_path": str(model_path),
-                "metrics_path": str(metrics_path),
-            }
-            with open(metrics_path, "r", encoding="utf-8") as file:
-                validation_results = json.load(file)
-
-            best_model_metrics = next(
-                metric
-                for metric in validation_results["validation_metrics"]
-                if metric["model"] == validation_results["best_model"]
             )
-
-            results["stages"]["model_evaluation"] = {
-                "status": "success",
-                "dataset": "validation",
-                "best_model": validation_results["best_model"],
-                "metrics": best_model_metrics,
-            }
-
-            if register_model:
-                results["stages"]["model_registration"] = {
-                    "status": "success",
-                    "model_name": training_result["registered_model"]["name"],
-                    "version": training_result["registered_model"]["version"],
-                }
 
         else:
+            # Stage 1: Data validation
             print("\n[1/3] Validating raw datasets...")
-            validate.main()
-            results["stages"]["data_validation"] = "success"
 
+            validate.main()
+
+            results["stages"]["data_validation"] = {
+                "status": "success"
+            }
+
+            # Stage 2: Feature engineering
             print("\n[2/3] Building features...")
+
             features_df = build_features.build_features()
 
             results["stages"]["feature_engineering"] = {
@@ -164,18 +216,37 @@ def run_data_pipeline(
                 "columns": len(features_df.columns),
             }
 
+            # Stage 3: Dataset splitting
             print("\n[3/3] Creating chronological splits...")
+
             split_data.main()
-            results["stages"]["data_splitting"] = "success"
+
+            results["stages"]["data_splitting"] = {
+                "status": "success"
+            }
+
+            # Full pipeline continues into model training
+            if full:
+                print("\n[4/5] Training and evaluating models...")
+
+                results["stages"].update(
+                    run_model_training(
+                        run_dir,
+                        register_model=register_model,
+                    )
+                )
 
         results["status"] = "success"
+
     except (Exception, SystemExit) as error:
         results["status"] = "failed"
         results["error"] = str(error)
         raise
 
     finally:
-        results["completed_at"] = datetime.now(timezone.utc).isoformat()
+        results["completed_at"] = datetime.now(
+            timezone.utc
+        ).isoformat()
 
         report_path = run_dir / "pipeline_run.json"
 
@@ -186,9 +257,10 @@ def run_data_pipeline(
 
     return results
 
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Run the Olist MLOps data pipeline."
+        description="Run the Olist MLOps pipeline."
     )
 
     parser.add_argument(
@@ -202,22 +274,31 @@ if __name__ == "__main__":
         action="store_true",
         help="Preview pipeline execution without modifying datasets.",
     )
+
     parser.add_argument(
         "--train-only",
         action="store_true",
-        help="Train a model using existing train and validation datasets.",
+        help="Train using existing train and validation datasets.",
     )
+
     parser.add_argument(
-    "--register-model",
-    action="store_true",
-    help="Register the selected model in MLflow Model Registry.",
-)
+        "--full",
+        action="store_true",
+        help="Run data processing, model training and evaluation.",
+    )
+
+    parser.add_argument(
+        "--register-model",
+        action="store_true",
+        help="Register the selected model in MLflow Model Registry.",
+    )
 
     args = parser.parse_args()
 
     run_data_pipeline(
-    overwrite=args.overwrite,
-    dry_run=args.dry_run,
-    train_only=args.train_only,
-    register_model=args.register_model,
-)
+        overwrite=args.overwrite,
+        dry_run=args.dry_run,
+        train_only=args.train_only,
+        full=args.full,
+        register_model=args.register_model,
+    )
